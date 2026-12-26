@@ -1,0 +1,24 @@
+{
+  "name": "Chronor — Temps, Argent & Jeu",
+  "short_name": "Chronor",
+  "description": "Application quotidienne local-first pour optimiser son temps, gagner de l'argent et s'amuser chaque jour.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#F7F4EE",
+  "theme_color": "#B37A22",
+  "lang": "fr",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
