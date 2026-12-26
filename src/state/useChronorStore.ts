@@ -1,9 +1,22 @@
+import { onAuthStateChanged, type User } from 'firebase/auth'
+import { deleteField } from 'firebase/firestore'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ACHIEVEMENTS_CATALOG } from '../data/catalogs'
 import { createCleanState, createDemoState } from '../data/seed'
 import { computeRealHourlyRate } from '../engine/arbitrage'
 import { audioEngine } from '../engine/audio'
 import { computeDealMetrics, round2 } from '../engine/finance'
+import {
+  ensureUserProfileInitialized,
+  patchOwnedDoc,
+  putOwnedDoc,
+  removeOwnedDoc,
+  replaceUserWorkspaceState,
+  saveUserProfile,
+  stateToUserProfileDoc,
+  subscribeUserWorkspace,
+  type UserProfileDoc,
+} from '../engine/firestoreSync'
 import {
   computeLevelInfo,
   evaluateNewlyUnlockedAchievements,
@@ -12,7 +25,13 @@ import {
   taskReward,
   updateStreak,
 } from '../engine/rpg'
-import { loadState, parseStateBackup, saveState } from '../engine/storage'
+import { parseStateBackup } from '../engine/storage'
+import {
+  auth,
+  getStandaloneSignInUrl,
+  signInWithGooglePopup,
+  signOutUser,
+} from '../firebase'
 import type {
   ActivityLogEntry,
   ActivityVibe,
@@ -43,13 +62,46 @@ export interface LiveFocusState {
   linkedTaskTitle: string | null
 }
 
+function mergeProfileIntoState(prev: ChronorState, profile: UserProfileDoc): ChronorState {
+  return {
+    ...prev,
+    energyToday: profile.energyToday,
+    impulseSavedTotalEur: profile.impulseSavedTotalEur,
+    hourlyProfile: profile.hourlyProfile,
+    rpg: profile.rpg,
+    highScores: profile.highScores,
+    customWheelActivities: profile.customWheelActivities ?? [],
+    settings: {
+      ...prev.settings,
+      userName: profile.userName,
+      theme: profile.theme,
+      soundEnabled: profile.soundEnabled,
+      soundscape: profile.soundscape,
+      soundVolume: profile.soundVolume,
+      defaultFocusMinutes: profile.defaultFocusMinutes,
+      isDemoData: false,
+    },
+  }
+}
+
 export function useChronorStore() {
-  const [state, setState] = useState<ChronorState>(() => loadState())
+  const [user, setUser] = useState<User | null>(null)
+  const [authReady, setAuthReady] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [authFallbackUrl, setAuthFallbackUrl] = useState<string | null>(null)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
+
+  const [state, setState] = useState<ChronorState>(() => createDemoState())
   const [toasts, setToasts] = useState<ToastNotice[]>([])
 
+  const stateRef = useRef(state)
+  useEffect(() => {
+    stateRef.current = state
+  }, [state])
+
   const [focus, setFocus] = useState<LiveFocusState>(() => ({
-    durationMin: state.settings.defaultFocusMinutes,
-    secondsLeft: state.settings.defaultFocusMinutes * 60,
+    durationMin: 25,
+    secondsLeft: 25 * 60,
     running: false,
     linkedTaskId: null,
     linkedTaskTitle: null,
@@ -61,18 +113,17 @@ export function useChronorStore() {
   const pushToast = useCallback((title: string, detail?: string, tone: ToastNotice['tone'] = 'gold') => {
     const id = uid('toast')
     setToasts((prev) => [...prev.slice(-3), { id, title, detail, tone }])
-    setTimeout(() => {
+    window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id))
     }, 4200)
   }, [])
 
-  // Persist to localStorage + sync theme attribute
+  // Apply light/dark theme attribute immediately
   useEffect(() => {
-    saveState(state)
     document.documentElement.dataset.theme = state.settings.theme
-  }, [state])
+  }, [state.settings.theme])
 
-  // Keep ambient soundscape synced when focus timer runs or soundscape changes
+  // Keep ambient soundscape synced
   useEffect(() => {
     if (focus.running && state.settings.soundEnabled && state.settings.soundscape !== 'silence') {
       audioEngine.startSoundscape(state.settings.soundscape, state.settings.soundVolume)
@@ -81,9 +132,113 @@ export function useChronorStore() {
     }
   }, [focus.running, state.settings.soundEnabled, state.settings.soundscape, state.settings.soundVolume])
 
-  const applyWithAchievements = useCallback(
-    (
-      updater: (prev: ChronorState) => ChronorState,
+  // Gate all Firestore listeners strictly inside onAuthStateChanged
+  useEffect(() => {
+    let unsubWorkspace: (() => void) | null = null
+
+    const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
+      unsubWorkspace?.()
+      unsubWorkspace = null
+      setUser(nextUser)
+      setAuthReady(true)
+
+      if (!nextUser) {
+        setSyncing(false)
+        setState((prev) => {
+          const preview = createDemoState()
+          preview.settings.theme = prev.settings.theme
+          return preview
+        })
+        return
+      }
+
+      setAuthFallbackUrl(null)
+      setAuthNotice(null)
+      setSyncing(true)
+
+      const cleanBase = createCleanState(nextUser.displayName || 'Explorateur')
+      cleanBase.settings.theme = stateRef.current.settings.theme
+      setState(cleanBase)
+
+      void ensureUserProfileInitialized(nextUser.uid, nextUser.displayName)
+        .then((created) => {
+          if (created) {
+            pushToast(
+              'Espace Chronor créé',
+              'Ton compte Google est prêt et synchronisé automatiquement.',
+              'emerald'
+            )
+          }
+        })
+        .catch(() => {
+          setAuthNotice('Erreur de synchronisation des données. Recharge la page ou reconnecte-toi.')
+        })
+
+      unsubWorkspace = subscribeUserWorkspace(nextUser.uid, {
+        onProfile: (profile) => {
+          setSyncing(false)
+          if (profile) {
+            setState((prev) => mergeProfileIntoState(prev, profile))
+          }
+        },
+        onTasks: (tasks) => setState((prev) => ({ ...prev, tasks })),
+        onFocusSessions: (focusSessions) => setState((prev) => ({ ...prev, focusSessions })),
+        onDeals: (deals) => setState((prev) => ({ ...prev, deals })),
+        onLeaks: (leaks) => setState((prev) => ({ ...prev, leaks })),
+        onGoals: (goals) => setState((prev) => ({ ...prev, goals })),
+        onRewards: (rewards) => setState((prev) => ({ ...prev, rewards })),
+        onVouchers: (vouchers) => setState((prev) => ({ ...prev, vouchers })),
+        onCheckins: (checkins) => setState((prev) => ({ ...prev, checkins })),
+        onActivityLogs: (activityLog) => setState((prev) => ({ ...prev, activityLog })),
+        onError: () => {
+          setSyncing(false)
+          setAuthNotice('Accès aux données momentanément interrompu. Vérifie ta connexion.')
+        },
+      })
+    })
+
+    return () => {
+      unsubWorkspace?.()
+      unsubAuth()
+    }
+  }, [pushToast])
+
+  // Sign-In with Google (popup-only + 127.0.0.1 redirect guard + embedded preview fallback)
+  const signInWithGoogle = useCallback(async (): Promise<User | null> => {
+    const outcome = await signInWithGooglePopup()
+    if (outcome.user) {
+      setAuthFallbackUrl(null)
+      setAuthNotice(null)
+      await ensureUserProfileInitialized(outcome.user.uid, outcome.user.displayName)
+      return outcome.user
+    }
+    if (outcome.needsBrowserOpen) {
+      setAuthFallbackUrl(getStandaloneSignInUrl())
+    }
+    if (outcome.errorMessage) {
+      setAuthNotice(outcome.errorMessage)
+      pushToast('Connexion Google requise', outcome.errorMessage, 'terracotta')
+    }
+    return null
+  }, [pushToast])
+
+  const signOutAccount = useCallback(async () => {
+    audioEngine.stopSoundscape()
+    setFocus((prev) => ({ ...prev, running: false }))
+    await signOutUser()
+    pushToast('Déconnecté', 'Tu consultes maintenant le mode aperçu.', 'neutral')
+  }, [pushToast])
+
+  // Deferred sign-in helper: never falls back to localStorage or synthetic guest IDs
+  const requireAuthUser = useCallback(async (): Promise<User | null> => {
+    if (auth.currentUser) return auth.currentUser
+    return signInWithGoogle()
+  }, [signInWithGoogle])
+
+  const persistProfileWithRewards = useCallback(
+    async (
+      currentUser: User,
+      nextStateDraft: ChronorState,
       rewardMeta?: {
         ecus?: number
         xp?: number
@@ -92,132 +247,138 @@ export function useChronorStore() {
         logEntry?: Omit<ActivityLogEntry, 'id' | 'timestamp'>
       }
     ) => {
-      const unlockedNotifications: Array<{ title: string; rewardEcus: number }> = []
+      const today = getTodayDateKey()
+      const streak = updateStreak(nextStateDraft.rpg.streakDays, nextStateDraft.rpg.lastActiveDateKey, today)
 
-      setState((prev) => {
-        let next = updater(prev)
-        const today = getTodayDateKey()
-        const streak = updateStreak(next.rpg.streakDays, next.rpg.lastActiveDateKey, today)
+      let ecus = nextStateDraft.rpg.ecus
+      let totalEcusEarned = nextStateDraft.rpg.totalEcusEarned
+      let xp = nextStateDraft.rpg.xp
+      const attributes = { ...nextStateDraft.rpg.attributes }
 
-        let ecus = next.rpg.ecus
-        let totalEcusEarned = next.rpg.totalEcusEarned
-        let xp = next.rpg.xp
-        const attributes = { ...next.rpg.attributes }
+      if (rewardMeta) {
+        if (rewardMeta.ecus && rewardMeta.ecus > 0) {
+          ecus += rewardMeta.ecus
+          totalEcusEarned += rewardMeta.ecus
+        }
+        if (rewardMeta.xp && rewardMeta.xp > 0) {
+          xp += rewardMeta.xp
+        }
+        if (rewardMeta.attr && rewardMeta.attrDelta) {
+          attributes[rewardMeta.attr] = Math.min(100, attributes[rewardMeta.attr] + rewardMeta.attrDelta)
+        }
+      }
 
-        if (rewardMeta) {
-          if (rewardMeta.ecus && rewardMeta.ecus > 0) {
-            ecus += rewardMeta.ecus
-            totalEcusEarned += rewardMeta.ecus
-          }
-          if (rewardMeta.xp && rewardMeta.xp > 0) {
-            xp += rewardMeta.xp
-          }
-          if (rewardMeta.attr && rewardMeta.attrDelta) {
-            attributes[rewardMeta.attr] = Math.min(100, attributes[rewardMeta.attr] + rewardMeta.attrDelta)
+      const candidate: ChronorState = {
+        ...nextStateDraft,
+        rpg: {
+          ...nextStateDraft.rpg,
+          ecus,
+          totalEcusEarned,
+          xp,
+          attributes,
+          streakDays: streak.streakDays,
+          lastActiveDateKey: streak.lastActiveDateKey,
+        },
+      }
+
+      const newlyUnlocked = evaluateNewlyUnlockedAchievements(candidate)
+      let finalState = candidate
+
+      if (newlyUnlocked.length > 0) {
+        let bonusEcus = 0
+        for (const id of newlyUnlocked) {
+          const def = ACHIEVEMENTS_CATALOG.find((a) => a.id === id)
+          if (def) {
+            bonusEcus += def.rewardEcus
+            pushToast(`Succès débloqué : ${def.title}`, `+${def.rewardEcus} Écus & +45 XP`, 'gold')
           }
         }
-
-        const log = rewardMeta?.logEntry
-          ? [
-              {
-                ...rewardMeta.logEntry,
-                id: uid('log'),
-                timestamp: new Date().toISOString(),
-              },
-              ...next.activityLog.slice(0, 79),
-            ]
-          : next.activityLog
-
-        next = {
-          ...next,
-          activityLog: log,
+        finalState = {
+          ...candidate,
           rpg: {
-            ...next.rpg,
-            ecus,
-            totalEcusEarned,
-            xp,
-            attributes,
-            streakDays: streak.streakDays,
-            lastActiveDateKey: streak.lastActiveDateKey,
+            ...candidate.rpg,
+            ecus: candidate.rpg.ecus + bonusEcus,
+            totalEcusEarned: candidate.rpg.totalEcusEarned + bonusEcus,
+            xp: candidate.rpg.xp + newlyUnlocked.length * 45,
+            unlockedAchievements: [...candidate.rpg.unlockedAchievements, ...newlyUnlocked],
           },
         }
+      }
 
-        const newlyUnlocked = evaluateNewlyUnlockedAchievements(next)
-        if (newlyUnlocked.length > 0) {
-          let bonusEcus = 0
-          for (const id of newlyUnlocked) {
-            const def = ACHIEVEMENTS_CATALOG.find((a) => a.id === id)
-            if (def) {
-              bonusEcus += def.rewardEcus
-              unlockedNotifications.push({ title: def.title, rewardEcus: def.rewardEcus })
-            }
-          }
-          next = {
-            ...next,
-            rpg: {
-              ...next.rpg,
-              ecus: next.rpg.ecus + bonusEcus,
-              totalEcusEarned: next.rpg.totalEcusEarned + bonusEcus,
-              xp: next.rpg.xp + newlyUnlocked.length * 45,
-              unlockedAchievements: [...next.rpg.unlockedAchievements, ...newlyUnlocked],
-            },
-          }
-        }
+      await saveUserProfile(currentUser.uid, stateToUserProfileDoc(currentUser.uid, finalState))
 
-        return next
-      })
-
-      for (const note of unlockedNotifications) {
-        pushToast(`Succès débloqué : ${note.title}`, `+${note.rewardEcus} Écus & +45 XP`, 'gold')
+      if (rewardMeta?.logEntry) {
+        const logId = uid('log')
+        await putOwnedDoc('activityLogs', logId, currentUser.uid, {
+          timestamp: new Date().toISOString(),
+          type: rewardMeta.logEntry.type,
+          title: rewardMeta.logEntry.title.slice(0, 240),
+          deltaEcus: rewardMeta.logEntry.deltaEcus,
+          deltaXp: rewardMeta.logEntry.deltaXp,
+          deltaEur: rewardMeta.logEntry.deltaEur,
+        })
       }
     },
     [pushToast]
   )
 
-  // Complete a Focus session (either naturally reaching 0 or manual early complete >= 1 min)
+  // Focus completion
   const completeFocusSession = useCallback(
-    (minutesCompleted: number, linkedTaskId: string | null, linkedTaskTitle: string | null) => {
+    async (minutesCompleted: number, linkedTaskId: string | null, linkedTaskTitle: string | null) => {
       const safeMin = Math.max(1, Math.round(minutesCompleted))
       const valueCreatedEur = round2((safeMin / 60) * hourlyStats.effectiveHourlyEur)
-      const { ecus, xp } = focusReward(safeMin, state.energyToday)
+      const { ecus, xp } = focusReward(safeMin, stateRef.current.energyToday)
       const today = getTodayDateKey()
 
       audioEngine.stopSoundscape()
-      audioEngine.playFocusComplete(state.settings.soundEnabled)
+      audioEngine.playFocusComplete(stateRef.current.settings.soundEnabled)
 
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          focusSessions: [
-            {
-              id: uid('fs'),
-              dateKey: today,
-              minutes: safeMin,
-              taskId: linkedTaskId ?? undefined,
-              taskTitle: linkedTaskTitle ?? undefined,
-              valueCreatedEur,
-              ecusEarned: ecus,
-              completedAt: new Date().toISOString(),
-            },
-            ...prev.focusSessions,
-          ],
-        }),
-        {
-          ecus,
-          xp,
-          attr: 'temps',
-          attrDelta: Math.max(2, Math.round(safeMin / 10)),
-          logEntry: {
-            type: 'focus',
-            title: linkedTaskTitle
-              ? `Focus Forge (${safeMin} min) — ${linkedTaskTitle}`
-              : `Session Focus Forge (${safeMin} min)`,
-            deltaEcus: ecus,
-            deltaXp: xp,
-            deltaEur: valueCreatedEur,
-          },
-        }
-      )
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
+      const sessionId = uid('fs')
+      const completedAt = new Date().toISOString()
+      const newSession = {
+        id: sessionId,
+        dateKey: today,
+        minutes: safeMin,
+        taskId: linkedTaskId ?? undefined,
+        taskTitle: linkedTaskTitle ? linkedTaskTitle.slice(0, 200) : undefined,
+        valueCreatedEur,
+        ecusEarned: ecus,
+        completedAt,
+      }
+
+      await putOwnedDoc('focusSessions', sessionId, currentUser.uid, {
+        dateKey: newSession.dateKey,
+        minutes: newSession.minutes,
+        taskId: newSession.taskId,
+        taskTitle: newSession.taskTitle,
+        valueCreatedEur: newSession.valueCreatedEur,
+        ecusEarned: newSession.ecusEarned,
+        completedAt: newSession.completedAt,
+      })
+
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        focusSessions: [newSession, ...stateRef.current.focusSessions],
+      }
+
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        ecus,
+        xp,
+        attr: 'temps',
+        attrDelta: Math.max(2, Math.round(safeMin / 10)),
+        logEntry: {
+          type: 'focus',
+          title: linkedTaskTitle
+            ? `Focus Forge (${safeMin} min) — ${linkedTaskTitle}`
+            : `Session Focus Forge (${safeMin} min)`,
+          deltaEcus: ecus,
+          deltaXp: xp,
+          deltaEur: valueCreatedEur,
+        },
+      })
 
       pushToast(
         `Session Focus terminée (${safeMin} min)`,
@@ -225,7 +386,7 @@ export function useChronorStore() {
         'emerald'
       )
     },
-    [applyWithAchievements, hourlyStats.effectiveHourlyEur, pushToast, state.energyToday, state.settings.soundEnabled]
+    [hourlyStats.effectiveHourlyEur, persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   const completeFocusRef = useRef(completeFocusSession)
@@ -233,7 +394,7 @@ export function useChronorStore() {
     completeFocusRef.current = completeFocusSession
   }, [completeFocusSession])
 
-  // Live interval ticker for global Focus timer
+  // Global ticking Focus interval
   useEffect(() => {
     if (!focus.running) return
     const timer = window.setInterval(() => {
@@ -241,7 +402,7 @@ export function useChronorStore() {
         if (!prev.running) return prev
         if (prev.secondsLeft <= 1) {
           window.setTimeout(() => {
-            completeFocusRef.current(prev.durationMin, prev.linkedTaskId, prev.linkedTaskTitle)
+            void completeFocusRef.current(prev.durationMin, prev.linkedTaskId, prev.linkedTaskTitle)
           }, 0)
           return {
             ...prev,
@@ -255,7 +416,6 @@ export function useChronorStore() {
     return () => window.clearInterval(timer)
   }, [focus.running])
 
-  // Focus controls
   const startFocus = useCallback(
     (durationMin?: number, taskId?: string | null, taskTitle?: string | null) => {
       setFocus((prev) => {
@@ -269,11 +429,11 @@ export function useChronorStore() {
           linkedTaskTitle: taskTitle !== undefined ? taskTitle : prev.linkedTaskTitle,
         }
       })
-      if (state.settings.soundEnabled && state.settings.soundscape !== 'silence') {
-        audioEngine.startSoundscape(state.settings.soundscape, state.settings.soundVolume)
+      if (stateRef.current.settings.soundEnabled && stateRef.current.settings.soundscape !== 'silence') {
+        audioEngine.startSoundscape(stateRef.current.settings.soundscape, stateRef.current.settings.soundVolume)
       }
     },
-    [state.settings.soundEnabled, state.settings.soundVolume, state.settings.soundscape]
+    []
   )
 
   const pauseFocus = useCallback(() => {
@@ -303,192 +463,217 @@ export function useChronorStore() {
       running: false,
       secondsLeft: durationMin * 60,
     }))
-    completeFocusSession(elapsedMin, linkedTaskId, linkedTaskTitle)
+    void completeFocusSession(elapsedMin, linkedTaskId, linkedTaskTitle)
   }, [completeFocusSession, focus])
 
-  // Settings & Theme
+  // Preferences (immediate visual toggle, cloud-saved when signed in)
   const toggleTheme = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      settings: {
-        ...prev.settings,
-        theme: prev.settings.theme === 'light' ? 'dark' : 'light',
-      },
-    }))
+    const nextTheme = stateRef.current.settings.theme === 'light' ? 'dark' : 'light'
+    const nextState: ChronorState = {
+      ...stateRef.current,
+      settings: { ...stateRef.current.settings, theme: nextTheme },
+    }
+    setState(nextState)
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
   }, [])
 
   const toggleSound = useCallback(() => {
-    setState((prev) => {
-      const nextEnabled = !prev.settings.soundEnabled
-      if (!nextEnabled) audioEngine.stopSoundscape()
-      return {
-        ...prev,
-        settings: { ...prev.settings, soundEnabled: nextEnabled },
-      }
-    })
+    const nextEnabled = !stateRef.current.settings.soundEnabled
+    if (!nextEnabled) audioEngine.stopSoundscape()
+    const nextState: ChronorState = {
+      ...stateRef.current,
+      settings: { ...stateRef.current.settings, soundEnabled: nextEnabled },
+    }
+    setState(nextState)
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
   }, [])
 
-  const setSoundscape = useCallback(
-    (soundscape: SoundscapeId) => {
-      setState((prev) => ({
-        ...prev,
-        settings: { ...prev.settings, soundscape },
-      }))
-      if (soundscape === 'silence') {
-        audioEngine.stopSoundscape()
-      } else if (state.settings.soundEnabled) {
-        audioEngine.startSoundscape(soundscape, state.settings.soundVolume)
-      }
-    },
-    [state.settings.soundEnabled, state.settings.soundVolume]
-  )
+  const setSoundscape = useCallback((soundscape: SoundscapeId) => {
+    const nextState: ChronorState = {
+      ...stateRef.current,
+      settings: { ...stateRef.current.settings, soundscape },
+    }
+    setState(nextState)
+    if (soundscape === 'silence') {
+      audioEngine.stopSoundscape()
+    } else if (nextState.settings.soundEnabled) {
+      audioEngine.startSoundscape(soundscape, nextState.settings.soundVolume)
+    }
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
+  }, [])
 
   const setSoundVolume = useCallback((volume: number) => {
-    setState((prev) => ({
-      ...prev,
-      settings: { ...prev.settings, soundVolume: volume },
-    }))
+    const nextState: ChronorState = {
+      ...stateRef.current,
+      settings: { ...stateRef.current.settings, soundVolume: volume },
+    }
+    setState(nextState)
     audioEngine.setSoundscapeVolume(volume)
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
   }, [])
 
   const setEnergyMode = useCallback((energyToday: EnergyMode) => {
-    setState((prev) => ({ ...prev, energyToday }))
+    const nextState: ChronorState = { ...stateRef.current, energyToday }
+    setState(nextState)
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
   }, [])
 
-  const updateUserName = useCallback((userName: string) => {
-    setState((prev) => ({
-      ...prev,
-      settings: { ...prev.settings, userName: userName.trim() || 'Explorateur' },
-    }))
-  }, [])
+  const updateUserName = useCallback(
+    async (userName: string) => {
+      const clean = userName.trim().slice(0, 80) || 'Explorateur'
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const nextState: ChronorState = {
+        ...stateRef.current,
+        settings: { ...stateRef.current.settings, userName: clean },
+      }
+      await saveUserProfile(currentUser.uid, stateToUserProfileDoc(currentUser.uid, nextState))
+    },
+    [requireAuthUser]
+  )
 
   // Tasks (1-3-5)
   const addTask = useCallback(
-    (input: {
+    async (input: {
       title: string
       tier: TaskTier
       category: TaskCategory
       estimatedMin: number
       potentialEur?: number
     }) => {
-      const title = input.title.trim()
+      const title = input.title.trim().slice(0, 200)
       if (!title) return
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
+      const taskId = uid('task')
       const today = getTodayDateKey()
-      setState((prev) => ({
-        ...prev,
-        tasks: [
-          {
-            id: uid('task'),
-            title,
-            tier: input.tier,
-            category: input.category,
-            estimatedMin: Math.max(5, input.estimatedMin),
-            potentialEur: input.potentialEur && input.potentialEur > 0 ? input.potentialEur : undefined,
-            done: false,
-            dateKey: today,
-          },
-          ...prev.tasks,
-        ],
-      }))
-      pushToast('Mission ajoutée au Cadran', title, 'neutral')
+      await putOwnedDoc('tasks', taskId, currentUser.uid, {
+        title,
+        tier: input.tier,
+        category: input.category,
+        estimatedMin: Math.max(5, Math.min(480, input.estimatedMin)),
+        potentialEur: input.potentialEur && input.potentialEur > 0 ? input.potentialEur : undefined,
+        done: false,
+        dateKey: today,
+        createdAt: new Date().toISOString(),
+      })
+      pushToast('Mission enregistrée', title, 'neutral')
     },
-    [pushToast]
+    [pushToast, requireAuthUser]
   )
 
   const toggleTaskDone = useCallback(
-    (taskId: string) => {
-      const target = state.tasks.find((t) => t.id === taskId)
+    async (taskId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const target = stateRef.current.tasks.find((t) => t.id === taskId)
       if (!target) return
+
       const becomingDone = !target.done
+      const completedAt = becomingDone ? new Date().toISOString() : undefined
+
+      await patchOwnedDoc('tasks', taskId, {
+        done: becomingDone,
+        completedAt: becomingDone ? completedAt : deleteField(),
+      })
 
       if (becomingDone) {
         const reward = taskReward(target.tier)
-        audioEngine.playRewardChime(state.settings.soundEnabled)
-        applyWithAchievements(
-          (prev) => ({
-            ...prev,
-            tasks: prev.tasks.map((t) =>
-              t.id === taskId ? { ...t, done: true, completedAt: new Date().toISOString() } : t
-            ),
-          }),
-          {
-            ecus: reward.ecus,
-            xp: reward.xp,
-            attr: target.category === 'cash' ? 'cash' : target.category === 'fun' ? 'audace' : 'temps',
-            attrDelta: target.tier === 'royal' ? 5 : target.tier === 'key' ? 3 : 1,
-            logEntry: {
-              type: 'task',
-              title: `Mission validée : ${target.title}`,
-              deltaEcus: reward.ecus,
-              deltaXp: reward.xp,
-              deltaEur: target.potentialEur,
-            },
-          }
-        )
-        pushToast(`Bravo ! +${reward.ecus} Écus · +${reward.xp} XP`, target.title, 'gold')
-      } else {
-        setState((prev) => ({
-          ...prev,
-          tasks: prev.tasks.map((t) =>
-            t.id === taskId ? { ...t, done: false, completedAt: undefined } : t
+        audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+        const nextDraft: ChronorState = {
+          ...stateRef.current,
+          tasks: stateRef.current.tasks.map((t) =>
+            t.id === taskId ? { ...t, done: true, completedAt } : t
           ),
-        }))
+        }
+        await persistProfileWithRewards(currentUser, nextDraft, {
+          ecus: reward.ecus,
+          xp: reward.xp,
+          attr: target.category === 'cash' ? 'cash' : target.category === 'fun' ? 'audace' : 'temps',
+          attrDelta: target.tier === 'royal' ? 5 : target.tier === 'key' ? 3 : 1,
+          logEntry: {
+            type: 'task',
+            title: `Mission validée : ${target.title}`,
+            deltaEcus: reward.ecus,
+            deltaXp: reward.xp,
+            deltaEur: target.potentialEur,
+          },
+        })
+        pushToast(`Bravo ! +${reward.ecus} Écus · +${reward.xp} XP`, target.title, 'gold')
       }
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled, state.tasks]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
-  const deleteTask = useCallback((taskId: string) => {
-    setState((prev) => ({
-      ...prev,
-      tasks: prev.tasks.filter((t) => t.id !== taskId),
-    }))
-  }, [])
+  const deleteTask = useCallback(
+    async (taskId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await removeOwnedDoc('tasks', taskId)
+    },
+    [requireAuthUser]
+  )
 
   // Evening check-in
   const saveEveningCheckin = useCallback(
-    (mood: 1 | 2 | 3 | 4 | 5, winNote: string) => {
+    async (mood: 1 | 2 | 3 | 4 | 5, winNote: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
       const today = getTodayDateKey()
-      const focusMinutes = state.focusSessions
+      const focusMinutes = stateRef.current.focusSessions
         .filter((s) => s.dateKey === today)
         .reduce((sum, s) => sum + s.minutes, 0)
-      const tasksCompleted = state.tasks.filter((t) => t.dateKey === today && t.done).length
-      const alreadyDoneToday = state.checkins.some((c) => c.dateKey === today)
+      const tasksCompleted = stateRef.current.tasks.filter((t) => t.dateKey === today && t.done).length
+      const alreadyDoneToday = stateRef.current.checkins.some((c) => c.dateKey === today)
 
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => {
-          const entry = {
-            dateKey: today,
-            mood,
-            energy: prev.energyToday,
-            winNote: winNote.trim() || 'Journée consignée dans le Cadran.',
-            focusMinutes,
-            tasksCompleted,
-            cashLoggedEur: 0,
-            createdAt: new Date().toISOString(),
-          }
-          const filtered = prev.checkins.filter((c) => c.dateKey !== today)
-          return {
-            ...prev,
-            checkins: [entry, ...filtered],
-          }
-        },
-        alreadyDoneToday
-          ? undefined
-          : {
-              ecus: 35,
-              xp: 45,
-              attr: 'vitalite',
-              attrDelta: 4,
-              logEntry: {
-                type: 'checkin',
-                title: `Bilan du soir : ${winNote.trim() || 'Moment de recul'}`,
-                deltaEcus: 35,
-                deltaXp: 45,
-              },
-            }
-      )
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+
+      const checkinDocId = `${currentUser.uid}_${today}`
+      const cleanNote = winNote.trim().slice(0, 400) || 'Journée consignée dans le Cadran.'
+      const entry = {
+        dateKey: today,
+        mood,
+        energy: stateRef.current.energyToday,
+        winNote: cleanNote,
+        focusMinutes,
+        tasksCompleted,
+        cashLoggedEur: 0,
+        createdAt: new Date().toISOString(),
+      }
+
+      await putOwnedDoc('checkins', checkinDocId, currentUser.uid, entry)
+
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        checkins: [entry, ...stateRef.current.checkins.filter((c) => c.dateKey !== today)],
+      }
+
+      if (!alreadyDoneToday) {
+        await persistProfileWithRewards(currentUser, nextDraft, {
+          ecus: 35,
+          xp: 45,
+          attr: 'vitalite',
+          attrDelta: 4,
+          logEntry: {
+            type: 'checkin',
+            title: `Bilan du soir : ${cleanNote}`,
+            deltaEcus: 35,
+            deltaXp: 45,
+          },
+        })
+      }
 
       pushToast(
         alreadyDoneToday ? 'Bilan du soir mis à jour' : 'Bilan du soir validé (+35 Écus)',
@@ -496,503 +681,612 @@ export function useChronorStore() {
         'gold'
       )
     },
-    [applyWithAchievements, pushToast, state.checkins, state.focusSessions, state.settings.soundEnabled, state.tasks]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   // Arbitrage
   const updateHourlyProfile = useCallback((patch: Partial<HourlyProfile>) => {
-    setState((prev) => ({
-      ...prev,
-      hourlyProfile: { ...prev.hourlyProfile, ...patch },
-    }))
+    const nextState: ChronorState = {
+      ...stateRef.current,
+      hourlyProfile: { ...stateRef.current.hourlyProfile, ...patch },
+    }
+    setState(nextState)
+    if (auth.currentUser) {
+      void saveUserProfile(auth.currentUser.uid, stateToUserProfileDoc(auth.currentUser.uid, nextState))
+    }
   }, [])
 
   const recordImpulseResist = useCallback(
-    (itemLabel: string, amountEur: number) => {
+    async (itemLabel: string, amountEur: number) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
       const safeEur = round2(Math.max(1, amountEur))
       const ecus = Math.min(120, Math.max(20, Math.round(safeEur * 0.45)))
       const xp = Math.min(100, Math.max(25, Math.round(safeEur * 0.4)))
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          impulseSavedTotalEur: round2(prev.impulseSavedTotalEur + safeEur),
-          goals: prev.goals.map((g, i) =>
-            i === 0 ? { ...g, savedEur: round2(g.savedEur + safeEur) } : g
-          ),
-        }),
-        {
-          ecus,
-          xp,
-          attr: 'cash',
-          attrDelta: 4,
-          logEntry: {
-            type: 'impulse',
-            title: `Achat impulsif évité : ${itemLabel || 'Envie passagère'}`,
-            deltaEcus: ecus,
-            deltaXp: xp,
-            deltaEur: safeEur,
-          },
-        }
-      )
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+
+      const firstGoal = stateRef.current.goals[0]
+      if (firstGoal) {
+        await patchOwnedDoc('goals', firstGoal.id, {
+          savedEur: round2(firstGoal.savedEur + safeEur),
+        })
+      }
+
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        impulseSavedTotalEur: round2(stateRef.current.impulseSavedTotalEur + safeEur),
+      }
+
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        ecus,
+        xp,
+        attr: 'cash',
+        attrDelta: 4,
+        logEntry: {
+          type: 'impulse',
+          title: `Achat impulsif évité : ${itemLabel.slice(0, 150) || 'Envie passagère'}`,
+          deltaEcus: ecus,
+          deltaXp: xp,
+          deltaEur: safeEur,
+        },
+      })
       pushToast(`+${safeEur} € gardés dans ton Coffre !`, `Récompense sang-froid : +${ecus} Écus`, 'emerald')
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   // Cash Deals
   const addDeal = useCallback(
-    (input: Omit<CashDeal, 'id' | 'createdAt' | 'soldAt'>) => {
+    async (input: Omit<CashDeal, 'id' | 'createdAt' | 'soldAt'>) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
       const today = getTodayDateKey()
+      const dealId = uid('deal')
       const metrics = computeDealMetrics(input, hourlyStats.effectiveHourlyEur)
       const isSold = input.stage === 'sold'
 
       if (isSold && metrics.netProfit > 0) {
-        audioEngine.playRewardChime(state.settings.soundEnabled)
+        audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
       }
 
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          deals: [
-            {
-              ...input,
-              id: uid('deal'),
-              createdAt: today,
-              soldAt: isSold ? today : undefined,
-            },
-            ...prev.deals,
-          ],
-          goals:
-            isSold && metrics.netProfit > 0
-              ? prev.goals.map((g, idx) =>
-                  idx === 0 ? { ...g, savedEur: round2(g.savedEur + metrics.netProfit) } : g
-                )
-              : prev.goals,
-        }),
-        isSold
-          ? {
-              ecus: Math.max(30, Math.min(160, Math.round(Math.max(0, metrics.netProfit) * 0.9))),
-              xp: 90,
-              attr: 'cash',
-              attrDelta: 6,
-              logEntry: {
-                type: 'deal',
-                title: `Deal encaissé : ${input.title}`,
-                deltaEur: metrics.netProfit,
-                deltaXp: 90,
-              },
-            }
-          : undefined
-      )
+      const dealDoc = {
+        title: input.title.trim().slice(0, 200),
+        category: input.category.trim().slice(0, 60),
+        platform: input.platform,
+        stage: input.stage,
+        buyPrice: Math.max(0, input.buyPrice),
+        sellPrice: Math.max(0, input.sellPrice),
+        shippingCost: Math.max(0, input.shippingCost),
+        otherFees: Math.max(0, input.otherFees),
+        timeSpentMin: Math.max(1, input.timeSpentMin),
+        notes: (input.notes || '').slice(0, 500),
+        createdAt: today,
+        soldAt: isSold ? today : undefined,
+      }
+
+      await putOwnedDoc('deals', dealId, currentUser.uid, dealDoc)
+
+      if (isSold) {
+        const firstGoal = stateRef.current.goals[0]
+        if (firstGoal && metrics.netProfit > 0) {
+          await patchOwnedDoc('goals', firstGoal.id, {
+            savedEur: round2(firstGoal.savedEur + metrics.netProfit),
+          })
+        }
+        const nextDraft: ChronorState = {
+          ...stateRef.current,
+          deals: [{ ...dealDoc, id: dealId }, ...stateRef.current.deals],
+        }
+        await persistProfileWithRewards(currentUser, nextDraft, {
+          ecus: Math.max(30, Math.min(160, Math.round(Math.max(0, metrics.netProfit) * 0.9))),
+          xp: 90,
+          attr: 'cash',
+          attrDelta: 6,
+          logEntry: {
+            type: 'deal',
+            title: `Deal encaissé : ${dealDoc.title}`,
+            deltaEur: metrics.netProfit,
+            deltaXp: 90,
+          },
+        })
+      }
 
       pushToast(
         isSold ? `Deal encaissé : +${metrics.netProfit} € nets` : 'Opportunité ajoutée au pipeline',
-        `${input.title} · ${metrics.hourlyRateEur} €/h réel`,
+        `${dealDoc.title} · ${metrics.hourlyRateEur} €/h réel`,
         isSold ? 'emerald' : 'neutral'
       )
     },
-    [applyWithAchievements, hourlyStats.effectiveHourlyEur, pushToast, state.settings.soundEnabled]
+    [hourlyStats.effectiveHourlyEur, persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   const updateDealStage = useCallback(
-    (dealId: string, stage: DealStage) => {
-      const existing = state.deals.find((d) => d.id === dealId)
+    async (dealId: string, stage: DealStage) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const existing = stateRef.current.deals.find((d) => d.id === dealId)
       if (!existing || existing.stage === stage) return
+
       const metrics = computeDealMetrics(existing, hourlyStats.effectiveHourlyEur)
       const becomingSold = stage === 'sold' && existing.stage !== 'sold'
+      const soldAt = stage === 'sold' ? getTodayDateKey() : undefined
+
+      await patchOwnedDoc('deals', dealId, {
+        stage,
+        soldAt: stage === 'sold' ? soldAt : deleteField(),
+      })
 
       if (becomingSold) {
-        audioEngine.playRewardChime(state.settings.soundEnabled)
-      }
-
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          deals: prev.deals.map((d) =>
-            d.id === dealId
-              ? { ...d, stage, soldAt: stage === 'sold' ? getTodayDateKey() : undefined }
-              : d
+        audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+        const firstGoal = stateRef.current.goals[0]
+        if (firstGoal && metrics.netProfit > 0) {
+          await patchOwnedDoc('goals', firstGoal.id, {
+            savedEur: round2(firstGoal.savedEur + metrics.netProfit),
+          })
+        }
+        const nextDraft: ChronorState = {
+          ...stateRef.current,
+          deals: stateRef.current.deals.map((d) =>
+            d.id === dealId ? { ...d, stage, soldAt } : d
           ),
-          goals:
-            becomingSold && metrics.netProfit > 0
-              ? prev.goals.map((g, idx) =>
-                  idx === 0 ? { ...g, savedEur: round2(g.savedEur + metrics.netProfit) } : g
-                )
-              : prev.goals,
-        }),
-        becomingSold
-          ? {
-              ecus: Math.max(30, Math.min(160, Math.round(Math.max(0, metrics.netProfit) * 0.9))),
-              xp: 95,
-              attr: 'cash',
-              attrDelta: 6,
-              logEntry: {
-                type: 'deal',
-                title: `Deal encaissé : ${existing.title}`,
-                deltaEur: metrics.netProfit,
-                deltaXp: 95,
-              },
-            }
-          : undefined
-      )
-
-      if (becomingSold) {
+        }
+        await persistProfileWithRewards(currentUser, nextDraft, {
+          ecus: Math.max(30, Math.min(160, Math.round(Math.max(0, metrics.netProfit) * 0.9))),
+          xp: 95,
+          attr: 'cash',
+          attrDelta: 6,
+          logEntry: {
+            type: 'deal',
+            title: `Deal encaissé : ${existing.title}`,
+            deltaEur: metrics.netProfit,
+            deltaXp: 95,
+          },
+        })
         pushToast(`Vente encaissée ! +${metrics.netProfit} € nets`, `${metrics.hourlyRateEur} €/h réel`, 'emerald')
       }
     },
-    [applyWithAchievements, hourlyStats.effectiveHourlyEur, pushToast, state.deals, state.settings.soundEnabled]
+    [hourlyStats.effectiveHourlyEur, persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
-  const deleteDeal = useCallback((dealId: string) => {
-    setState((prev) => ({
-      ...prev,
-      deals: prev.deals.filter((d) => d.id !== dealId),
-    }))
-  }, [])
+  const deleteDeal = useCallback(
+    async (dealId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await removeOwnedDoc('deals', dealId)
+    },
+    [requireAuthUser]
+  )
 
   // Subscription Leaks
-  const addLeak = useCallback((input: Omit<SubscriptionLeak, 'id' | 'status' | 'cutAt'>) => {
-    setState((prev) => ({
-      ...prev,
-      leaks: [
-        {
-          ...input,
-          id: uid('leak'),
-          status: 'active',
-        },
-        ...prev.leaks,
-      ],
-    }))
-  }, [])
+  const addLeak = useCallback(
+    async (input: Omit<SubscriptionLeak, 'id' | 'status' | 'cutAt'>) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const leakId = uid('leak')
+      await putOwnedDoc('leaks', leakId, currentUser.uid, {
+        name: input.name.trim().slice(0, 140),
+        category: input.category.trim().slice(0, 60),
+        monthlyCost: Math.max(0.01, input.monthlyCost),
+        frequencyLabel: input.frequencyLabel.slice(0, 60),
+        status: 'active',
+        createdAt: new Date().toISOString(),
+      })
+    },
+    [requireAuthUser]
+  )
 
   const toggleLeakStatus = useCallback(
-    (leakId: string) => {
-      const target = state.leaks.find((l) => l.id === leakId)
+    async (leakId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const target = stateRef.current.leaks.find((l) => l.id === leakId)
       if (!target) return
+
       const cutting = target.status === 'active'
       const annual = round2(target.monthlyCost * 12)
+      const cutAt = cutting ? getTodayDateKey() : undefined
+
+      await patchOwnedDoc('leaks', leakId, {
+        status: cutting ? 'cut' : 'active',
+        cutAt: cutting ? cutAt : deleteField(),
+      })
 
       if (cutting) {
-        audioEngine.playRewardChime(state.settings.soundEnabled)
-      }
-
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          leaks: prev.leaks.map((l) =>
-            l.id === leakId
-              ? { ...l, status: cutting ? 'cut' : 'active', cutAt: cutting ? getTodayDateKey() : undefined }
-              : l
+        audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+        const nextDraft: ChronorState = {
+          ...stateRef.current,
+          leaks: stateRef.current.leaks.map((l) =>
+            l.id === leakId ? { ...l, status: 'cut', cutAt } : l
           ),
-        }),
-        cutting
-          ? {
-              ecus: 60,
-              xp: 70,
-              attr: 'cash',
-              attrDelta: 5,
-              logEntry: {
-                type: 'leak',
-                title: `Fuite coupée : ${target.name} (+${annual} €/an)`,
-                deltaEcus: 60,
-                deltaXp: 70,
-                deltaEur: annual,
-              },
-            }
-          : undefined
-      )
-
-      if (cutting) {
+        }
+        await persistProfileWithRewards(currentUser, nextDraft, {
+          ecus: 60,
+          xp: 70,
+          attr: 'cash',
+          attrDelta: 5,
+          logEntry: {
+            type: 'leak',
+            title: `Fuite coupée : ${target.name} (+${annual} €/an)`,
+            deltaEcus: 60,
+            deltaXp: 70,
+            deltaEur: annual,
+          },
+        })
         pushToast(`Fuite colmatée : +${annual} €/an récupérés !`, '+60 Écus · +70 XP', 'emerald')
       }
     },
-    [applyWithAchievements, pushToast, state.leaks, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
-  const deleteLeak = useCallback((leakId: string) => {
-    setState((prev) => ({
-      ...prev,
-      leaks: prev.leaks.filter((l) => l.id !== leakId),
-    }))
-  }, [])
+  const deleteLeak = useCallback(
+    async (leakId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await removeOwnedDoc('leaks', leakId)
+    },
+    [requireAuthUser]
+  )
 
-  // Savings goals
-  const addGoal = useCallback((input: Omit<SavingsGoal, 'id'>) => {
-    setState((prev) => ({
-      ...prev,
-      goals: [...prev.goals, { ...input, id: uid('goal') }],
-    }))
-  }, [])
+  // Savings Goals
+  const addGoal = useCallback(
+    async (input: Omit<SavingsGoal, 'id'>) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const goalId = uid('goal')
+      await putOwnedDoc('goals', goalId, currentUser.uid, {
+        title: input.title.trim().slice(0, 160),
+        targetEur: Math.max(1, input.targetEur),
+        savedEur: Math.max(0, input.savedEur),
+        horizonLabel: input.horizonLabel.trim().slice(0, 60),
+        createdAt: new Date().toISOString(),
+      })
+    },
+    [requireAuthUser]
+  )
 
-  const contributeGoal = useCallback((goalId: string, deltaEur: number) => {
-    setState((prev) => ({
-      ...prev,
-      goals: prev.goals.map((g) =>
-        g.id === goalId ? { ...g, savedEur: Math.max(0, round2(g.savedEur + deltaEur)) } : g
-      ),
-    }))
-  }, [])
+  const contributeGoal = useCallback(
+    async (goalId: string, deltaEur: number) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const target = stateRef.current.goals.find((g) => g.id === goalId)
+      if (!target) return
+      await patchOwnedDoc('goals', goalId, {
+        savedEur: Math.max(0, round2(target.savedEur + deltaEur)),
+      })
+    },
+    [requireAuthUser]
+  )
 
-  const deleteGoal = useCallback((goalId: string) => {
-    setState((prev) => ({
-      ...prev,
-      goals: prev.goals.filter((g) => g.id !== goalId),
-    }))
-  }, [])
+  const deleteGoal = useCallback(
+    async (goalId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await removeOwnedDoc('goals', goalId)
+    },
+    [requireAuthUser]
+  )
 
-  // Mini-games & Wheel
+  // Arena Mini-games & Wheel
   const recordMarketGameResult = useCallback(
-    (profitEur: number, rankLabel: string, bonusEcus: number) => {
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          highScores: {
-            ...prev.highScores,
-            marketBestProfitEur: Math.max(prev.highScores.marketBestProfitEur, profitEur),
-            marketGamesPlayed: prev.highScores.marketGamesPlayed + 1,
-          },
-        }),
-        {
-          ecus: bonusEcus,
-          xp: 45,
-          attr: 'audace',
-          attrDelta: 4,
-          logEntry: {
-            type: 'game',
-            title: `Marché Express : ${profitEur >= 0 ? '+' : ''}${profitEur} € (${rankLabel})`,
-            deltaEcus: bonusEcus,
-            deltaXp: 45,
-          },
-        }
-      )
+    async (profitEur: number, rankLabel: string, bonusEcus: number) => {
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        highScores: {
+          ...stateRef.current.highScores,
+          marketBestProfitEur: Math.max(stateRef.current.highScores.marketBestProfitEur, profitEur),
+          marketGamesPlayed: stateRef.current.highScores.marketGamesPlayed + 1,
+        },
+      }
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        ecus: bonusEcus,
+        xp: 45,
+        attr: 'audace',
+        attrDelta: 4,
+        logEntry: {
+          type: 'game',
+          title: `Marché Express : ${profitEur >= 0 ? '+' : ''}${profitEur} € (${rankLabel})`,
+          deltaEcus: bonusEcus,
+          deltaXp: 45,
+        },
+      })
       pushToast(`Marché Express terminé : ${rankLabel}`, `+${bonusEcus} Écus · +45 XP`, 'gold')
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   const recordChronoResult = useCallback(
-    (errorMs: number | null, reactionMs: number | null) => {
+    async (errorMs: number | null, reactionMs: number | null) => {
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
       const ecus =
         (errorMs !== null && errorMs <= 120) || (reactionMs !== null && reactionMs <= 240) ? 35 : 20
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          highScores: {
-            ...prev.highScores,
-            chronoBestErrorMs:
-              errorMs === null
-                ? prev.highScores.chronoBestErrorMs
-                : prev.highScores.chronoBestErrorMs === null
-                  ? errorMs
-                  : Math.min(prev.highScores.chronoBestErrorMs, errorMs),
-            chronoBestReactionMs:
-              reactionMs === null
-                ? prev.highScores.chronoBestReactionMs
-                : prev.highScores.chronoBestReactionMs === null
-                  ? reactionMs
-                  : Math.min(prev.highScores.chronoBestReactionMs, reactionMs),
-            chronoGamesPlayed: prev.highScores.chronoGamesPlayed + 1,
-          },
-        }),
-        {
-          ecus,
-          xp: 30,
-          attr: 'audace',
-          attrDelta: 3,
-          logEntry: {
-            type: 'game',
-            title:
-              errorMs !== null
-                ? `Chrono-Précision : écart de ${errorMs} ms`
-                : `Réflexe Horloger : ${reactionMs} ms`,
-            deltaEcus: ecus,
-            deltaXp: 30,
-          },
-        }
-      )
-      pushToast(`Record Chrono enregistré !`, `+${ecus} Écus · +30 XP`, 'gold')
+
+      const prevScores = stateRef.current.highScores
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        highScores: {
+          ...prevScores,
+          chronoBestErrorMs:
+            errorMs === null
+              ? prevScores.chronoBestErrorMs
+              : prevScores.chronoBestErrorMs === null
+                ? errorMs
+                : Math.min(prevScores.chronoBestErrorMs, errorMs),
+          chronoBestReactionMs:
+            reactionMs === null
+              ? prevScores.chronoBestReactionMs
+              : prevScores.chronoBestReactionMs === null
+                ? reactionMs
+                : Math.min(prevScores.chronoBestReactionMs, reactionMs),
+          chronoGamesPlayed: prevScores.chronoGamesPlayed + 1,
+        },
+      }
+
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        ecus,
+        xp: 30,
+        attr: 'audace',
+        attrDelta: 3,
+        logEntry: {
+          type: 'game',
+          title:
+            errorMs !== null
+              ? `Chrono-Précision : écart de ${errorMs} ms`
+              : `Réflexe Horloger : ${reactionMs} ms`,
+          deltaEcus: ecus,
+          deltaXp: 30,
+        },
+      })
+      pushToast('Record Chrono enregistré !', `+${ecus} Écus · +30 XP`, 'gold')
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   const recordChimeResult = useCallback(
-    (roundReached: number) => {
+    async (roundReached: number) => {
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
       const ecus = Math.min(60, Math.max(15, roundReached * 8))
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          highScores: {
-            ...prev.highScores,
-            chimeBestRound: Math.max(prev.highScores.chimeBestRound, roundReached),
-            chimeGamesPlayed: prev.highScores.chimeGamesPlayed + 1,
-          },
-        }),
-        {
-          ecus,
-          xp: 35,
-          attr: 'vitalite',
-          attrDelta: 3,
-          logEntry: {
-            type: 'game',
-            title: `Carillon d’Or : manche ${roundReached} atteinte`,
-            deltaEcus: ecus,
-            deltaXp: 35,
-          },
-        }
-      )
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        highScores: {
+          ...stateRef.current.highScores,
+          chimeBestRound: Math.max(stateRef.current.highScores.chimeBestRound, roundReached),
+          chimeGamesPlayed: stateRef.current.highScores.chimeGamesPlayed + 1,
+        },
+      }
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        ecus,
+        xp: 35,
+        attr: 'vitalite',
+        attrDelta: 3,
+        logEntry: {
+          type: 'game',
+          title: `Carillon d’Or : manche ${roundReached} atteinte`,
+          deltaEcus: ecus,
+          deltaXp: 35,
+        },
+      })
       pushToast(`Carillon d’Or — Manche ${roundReached}`, `+${ecus} Écus · +35 XP`, 'gold')
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   const addCustomWheelActivity = useCallback(
-    (title: string, minutes: 5 | 15 | 30, vibe: ActivityVibe, bonusText: string) => {
+    async (title: string, minutes: 5 | 15 | 30, vibe: ActivityVibe, bonusText: string) => {
       if (!title.trim()) return
-      setState((prev) => ({
-        ...prev,
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
+      const nextState: ChronorState = {
+        ...stateRef.current,
         customWheelActivities: [
           {
             id: uid('cw'),
-            title: title.trim(),
+            title: title.trim().slice(0, 160),
             minutes,
             vibe,
-            bonusText: bonusText.trim() || 'Idée personnelle ajoutée à ta roue.',
+            bonusText: (bonusText.trim() || 'Idée personnelle ajoutée à ta roue.').slice(0, 200),
           },
-          ...prev.customWheelActivities,
+          ...stateRef.current.customWheelActivities.slice(0, 49),
         ],
-      }))
+      }
+      await saveUserProfile(currentUser.uid, stateToUserProfileDoc(currentUser.uid, nextState))
+      pushToast('Idée ajoutée à ta Roue', title.trim(), 'gold')
     },
-    []
+    [pushToast, requireAuthUser]
   )
 
   const completeWheelActivity = useCallback(
-    (title: string) => {
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements((prev) => prev, {
+    async (title: string) => {
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+
+      await persistProfileWithRewards(currentUser, stateRef.current, {
         ecus: 25,
         xp: 30,
         attr: 'audace',
         attrDelta: 3,
         logEntry: {
           type: 'wheel',
-          title: `Défi Roue accompli : ${title}`,
+          title: `Défi Roue accompli : ${title.slice(0, 180)}`,
           deltaEcus: 25,
           deltaXp: 30,
         },
       })
       pushToast('Micro-aventure accomplie !', '+25 Écus · +30 XP', 'gold')
     },
-    [applyWithAchievements, pushToast, state.settings.soundEnabled]
+    [persistProfileWithRewards, pushToast, requireAuthUser]
   )
 
   // Rewards Shop
-  const addRewardItem = useCallback((input: Omit<RewardItem, 'id' | 'timesClaimed'>) => {
-    setState((prev) => ({
-      ...prev,
-      rewards: [...prev.rewards, { ...input, id: uid('rew'), timesClaimed: 0 }],
-    }))
-  }, [])
-
-  const deleteRewardItem = useCallback((rewardId: string) => {
-    setState((prev) => ({
-      ...prev,
-      rewards: prev.rewards.filter((r) => r.id !== rewardId),
-    }))
-  }, [])
-
-  const claimReward = useCallback(
-    (rewardId: string) => {
-      const item = state.rewards.find((r) => r.id === rewardId)
-      if (!item) return
-      if (state.rpg.ecus < item.costEcus) {
-        pushToast('Écus insuffisants', `Il te manque ${item.costEcus - state.rpg.ecus} Écus.`, 'terracotta')
-        return
-      }
-      audioEngine.playRewardChime(state.settings.soundEnabled)
-      applyWithAchievements(
-        (prev) => ({
-          ...prev,
-          rpg: {
-            ...prev.rpg,
-            ecus: prev.rpg.ecus - item.costEcus,
-          },
-          rewards: prev.rewards.map((r) =>
-            r.id === rewardId ? { ...r, timesClaimed: r.timesClaimed + 1 } : r
-          ),
-          vouchers: [
-            {
-              id: uid('vch'),
-              rewardId: item.id,
-              title: item.title,
-              costEcus: item.costEcus,
-              claimedAt: new Date().toISOString(),
-              redeemed: false,
-            },
-            ...prev.vouchers,
-          ],
-        }),
-        {
-          xp: 25,
-          attr: 'vitalite',
-          attrDelta: 3,
-          logEntry: {
-            type: 'reward',
-            title: `Bon de plaisir réclamé : ${item.title}`,
-            deltaEcus: -item.costEcus,
-            deltaXp: 25,
-          },
-        }
-      )
-      pushToast('Bon de plaisir débloqué !', `Profite sans culpabilité : ${item.title}`, 'gold')
+  const addRewardItem = useCallback(
+    async (input: Omit<RewardItem, 'id' | 'timesClaimed'>) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const rewardId = uid('rew')
+      await putOwnedDoc('rewards', rewardId, currentUser.uid, {
+        title: input.title.trim().slice(0, 160),
+        description: input.description.trim().slice(0, 300),
+        costEcus: Math.max(10, Math.round(input.costEcus)),
+        category: input.category,
+        timesClaimed: 0,
+        createdAt: new Date().toISOString(),
+      })
     },
-    [applyWithAchievements, pushToast, state.rewards, state.rpg.ecus, state.settings.soundEnabled]
+    [requireAuthUser]
   )
 
-  const redeemVoucher = useCallback((voucherId: string) => {
-    setState((prev) => ({
-      ...prev,
-      vouchers: prev.vouchers.map((v) =>
-        v.id === voucherId ? { ...v, redeemed: true, redeemedAt: new Date().toISOString() } : v
-      ),
-    }))
-  }, [])
+  const deleteRewardItem = useCallback(
+    async (rewardId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await removeOwnedDoc('rewards', rewardId)
+    },
+    [requireAuthUser]
+  )
 
-  // Data Sovereignty
-  const resetToClean = useCallback(() => {
+  const claimReward = useCallback(
+    async (rewardId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      const item = stateRef.current.rewards.find((r) => r.id === rewardId)
+      if (!item) return
+
+      if (stateRef.current.rpg.ecus < item.costEcus) {
+        pushToast(
+          'Écus insuffisants',
+          `Il te manque ${item.costEcus - stateRef.current.rpg.ecus} Écus.`,
+          'terracotta'
+        )
+        return
+      }
+
+      audioEngine.playRewardChime(stateRef.current.settings.soundEnabled)
+      const voucherId = uid('vch')
+      const claimedAt = new Date().toISOString()
+
+      await putOwnedDoc('vouchers', voucherId, currentUser.uid, {
+        rewardId: item.id,
+        title: item.title.slice(0, 160),
+        costEcus: item.costEcus,
+        claimedAt,
+        redeemed: false,
+      })
+      await patchOwnedDoc('rewards', item.id, {
+        timesClaimed: item.timesClaimed + 1,
+      })
+
+      const nextDraft: ChronorState = {
+        ...stateRef.current,
+        vouchers: [
+          {
+            id: voucherId,
+            rewardId: item.id,
+            title: item.title,
+            costEcus: item.costEcus,
+            claimedAt,
+            redeemed: false,
+          },
+          ...stateRef.current.vouchers,
+        ],
+        rpg: {
+          ...stateRef.current.rpg,
+          ecus: stateRef.current.rpg.ecus - item.costEcus,
+        },
+      }
+
+      await persistProfileWithRewards(currentUser, nextDraft, {
+        xp: 25,
+        attr: 'vitalite',
+        attrDelta: 3,
+        logEntry: {
+          type: 'reward',
+          title: `Bon de plaisir réclamé : ${item.title}`,
+          deltaEcus: -item.costEcus,
+          deltaXp: 25,
+        },
+      })
+      pushToast('Bon de plaisir débloqué !', `Profite sans culpabilité : ${item.title}`, 'gold')
+    },
+    [persistProfileWithRewards, pushToast, requireAuthUser]
+  )
+
+  const redeemVoucher = useCallback(
+    async (voucherId: string) => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return
+      await patchOwnedDoc('vouchers', voucherId, {
+        redeemed: true,
+        redeemedAt: new Date().toISOString(),
+      })
+    },
+    [requireAuthUser]
+  )
+
+  // Data Management (Cloud-synced)
+  const resetToClean = useCallback(async () => {
+    const currentUser = await requireAuthUser()
+    if (!currentUser) return
     audioEngine.stopSoundscape()
     setFocus((prev) => ({ ...prev, running: false }))
-    const clean = createCleanState(state.settings.userName)
-    clean.settings.theme = state.settings.theme
-    setState(clean)
+    const clean = createCleanState(currentUser.displayName || stateRef.current.settings.userName)
+    clean.settings.theme = stateRef.current.settings.theme
+    await replaceUserWorkspaceState(currentUser.uid, clean)
     pushToast('Atelier réinitialisé', 'Tu pars sur une feuille blanche avec 50 Écus de bienvenue.', 'neutral')
-  }, [pushToast, state.settings.theme, state.settings.userName])
+  }, [pushToast, requireAuthUser])
 
-  const loadDemoShowcase = useCallback(() => {
+  const loadDemoShowcase = useCallback(async () => {
+    const currentUser = await requireAuthUser()
+    if (!currentUser) return
     const demo = createDemoState()
-    demo.settings.theme = state.settings.theme
-    setState(demo)
-    pushToast('Mode Vitrine chargé', 'Explore toutes les données d’exemple de Chronor.', 'gold')
-  }, [pushToast, state.settings.theme])
+    demo.settings.userName = currentUser.displayName || demo.settings.userName
+    demo.settings.theme = stateRef.current.settings.theme
+    demo.settings.isDemoData = false
+    await replaceUserWorkspaceState(currentUser.uid, demo)
+    pushToast('Exemples chargés sur ton compte', 'Tu peux les modifier ou repartir à zéro à tout moment.', 'gold')
+  }, [pushToast, requireAuthUser])
 
   const importJsonBackup = useCallback(
-    (jsonText: string): boolean => {
+    async (jsonText: string): Promise<boolean> => {
+      const currentUser = await requireAuthUser()
+      if (!currentUser) return false
       const parsed = parseStateBackup(jsonText)
       if (!parsed) {
-        pushToast('Import impossible', 'Le fichier JSON ne correspond pas à une sauvegarde Chronor valide.', 'terracotta')
+        pushToast(
+          'Import impossible',
+          'Le fichier JSON ne correspond pas à une sauvegarde Chronor valide.',
+          'terracotta'
+        )
         return false
       }
-      setState(parsed)
-      pushToast('Sauvegarde restaurée', 'Toutes tes données locales ont été importées.', 'emerald')
+      parsed.settings.isDemoData = false
+      await replaceUserWorkspaceState(currentUser.uid, parsed)
+      pushToast('Sauvegarde restaurée', 'Toutes tes données ont été synchronisées sur ton compte.', 'emerald')
       return true
     },
-    [pushToast]
+    [pushToast, requireAuthUser]
   )
 
   return {
+    user,
+    authReady,
+    syncing,
+    authFallbackUrl,
+    authNotice,
+    signInWithGoogle,
+    signOutAccount,
     state,
     toasts,
     focus,

@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "chronor-app-rrx",
+    "production": "chronor-app-rrx"
+  }
+}

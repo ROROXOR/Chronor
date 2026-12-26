@@ -1,7 +1,10 @@
 import {
   Coins,
   Compass,
+  ExternalLink,
   Gamepad2,
+  LogIn,
+  LogOut,
   Moon,
   Scale,
   Search,
@@ -54,7 +57,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [paletteOpen])
 
-  const { state, focus, hourlyStats, levelInfo } = store
+  const { state, focus, hourlyStats, levelInfo, user, authFallbackUrl, authNotice } = store
   const liveFocusClock = `${String(Math.floor(focus.secondsLeft / 60)).padStart(2, '0')}:${String(
     focus.secondsLeft % 60
   ).padStart(2, '0')}`
@@ -103,7 +106,7 @@ export function App() {
         <div className="sidebar-footer">
           <div className="sidebar-profile-card">
             <div className="profile-row">
-              <span className="profile-rank">{state.settings.userName}</span>
+              <span className="profile-rank">{user?.displayName || state.settings.userName}</span>
               <span className="profile-level">Niv. {levelInfo.level}</span>
             </div>
             <div className="xp-track">
@@ -114,6 +117,30 @@ export function App() {
               <span className="mono">{state.rpg.ecus} Écus</span>
             </div>
           </div>
+
+          {user ? (
+            <button
+              type="button"
+              id="sidebar-signout-btn"
+              className="btn btn-sm"
+              style={{ width: '100%' }}
+              onClick={() => void store.signOutAccount()}
+            >
+              <LogOut size={14} />
+              Déconnexion
+            </button>
+          ) : (
+            <button
+              type="button"
+              id="sidebar-signin-btn"
+              className="btn btn-sm btn-primary"
+              style={{ width: '100%' }}
+              onClick={() => void store.signInWithGoogle()}
+            >
+              <LogIn size={14} />
+              Se connecter avec Google
+            </button>
+          )}
 
           <div className="sidebar-actions">
             <button
@@ -198,6 +225,19 @@ export function App() {
               {state.rpg.ecus} Écus
             </button>
 
+            {!user && (
+              <button
+                type="button"
+                id="topbar-signin-btn"
+                className="btn btn-sm btn-primary mobile-only-btn"
+                onClick={() => void store.signInWithGoogle()}
+                aria-label="Se connecter avec Google"
+                title="Se connecter avec Google"
+              >
+                <LogIn size={14} />
+              </button>
+            )}
+
             <button
               type="button"
               className="btn btn-icon btn-sm mobile-only-btn"
@@ -211,6 +251,24 @@ export function App() {
         </header>
 
         <main className="main-content">
+          {(authNotice || authFallbackUrl) && (
+            <div className="demo-strip" role="alert">
+              <span>{authNotice || 'Ouvre Chronor dans ton navigateur pour finaliser la connexion Google.'}</span>
+              {authFallbackUrl && (
+                <a
+                  href={authFallbackUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-sm btn-primary"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <ExternalLink size={14} />
+                  Open in Browser to Sign In
+                </a>
+              )}
+            </div>
+          )}
+
           {activeTab === 'today' && <TodayView store={store} onNavigate={setActiveTab} />}
           {activeTab === 'arbitrage' && <ArbitrageView store={store} />}
           {activeTab === 'cash' && <CashView store={store} />}

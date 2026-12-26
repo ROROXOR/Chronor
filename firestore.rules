@@ -1,0 +1,441 @@
+rules_version = '2';
+
+// Assumed Data Model (Chronor — Single-Owner Personal Workspace):
+// - userProfiles/{uid}: ownerId (string, immutable, == uid), userName (string <= 80), theme ('light'|'dark'),
+//   soundEnabled (bool), soundscape ('silence'|'rain'|'brown'|'focus'), soundVolume (number 0..1),
+//   defaultFocusMinutes (number 1..180), energyToday ('turbo'|'cruise'|'eco'), impulseSavedTotalEur (number >= 0),
+//   hourlyProfile (map, 6 keys), rpg (map, 7 keys), highScores (map, 7 keys), customWheelActivities (list <= 60),
+//   updatedAt (string <= 40).
+// - tasks/{taskId}: ownerId (immutable), title (1..200), tier ('royal'|'key'|'blitz'),
+//   category ('temps'|'cash'|'perso'|'fun'), estimatedMin (1..1440), potentialEur (optional number >= 0),
+//   done (bool), completedAt (optional string <= 40), dateKey (YYYY-MM-DD), createdAt (string <= 40, immutable).
+// - focusSessions/{sessionId}: ownerId (immutable), dateKey (YYYY-MM-DD), minutes (1..600),
+//   taskId (optional string <= 128), taskTitle (optional string <= 200), valueCreatedEur (number >= 0),
+//   ecusEarned (number >= 0), completedAt (string <= 40, immutable).
+// - deals/{dealId}: ownerId (immutable), title (1..200), category (1..60), platform (9 enum values),
+//   stage ('radar'|'stock'|'listed'|'sold'), buyPrice/sellPrice/shippingCost/otherFees (number >= 0),
+//   timeSpentMin (1..10000), notes (string <= 500), createdAt (string <= 40, immutable), soldAt (optional string <= 40).
+// - leaks/{leakId}: ownerId (immutable), name (1..140), category (1..60), monthlyCost (number > 0),
+//   frequencyLabel (1..60), status ('active'|'cut'), cutAt (optional string <= 40), createdAt (string <= 40, immutable).
+// - goals/{goalId}: ownerId (immutable), title (1..160), targetEur (number > 0), savedEur (number >= 0),
+//   horizonLabel (string <= 60), createdAt (string <= 40, immutable).
+// - rewards/{rewardId}: ownerId (immutable), title (1..160), description (string <= 300), costEcus (number >= 1),
+//   category ('plaisir'|'loisir'|'achat'|'repos'), timesClaimed (number >= 0), createdAt (string <= 40, immutable).
+// - vouchers/{voucherId}: ownerId (immutable), rewardId (string <= 128, immutable), title (1..160, immutable),
+//   costEcus (number >= 0, immutable), claimedAt (string <= 40, immutable), redeemed (bool), redeemedAt (optional string <= 40).
+// - checkins/{checkinId}: ownerId (immutable), dateKey (YYYY-MM-DD, immutable), mood (1..5),
+//   energy ('turbo'|'cruise'|'eco'), winNote (string <= 400), focusMinutes (number >= 0),
+//   tasksCompleted (number >= 0), cashLoggedEur (number >= 0), createdAt (string <= 40).
+// - activityLogs/{logId}: ownerId (immutable), timestamp (string <= 40, immutable), type (9 enum values),
+//   title (1..240), deltaEcus/deltaXp/deltaEur (optional numbers).
+//
+// Access Matrix (All 10 collections are strictly private, owner-scoped, default-deny):
+// - userProfiles/{uid}: get/delete -> isOwner(uid); list -> denied; create/update -> isOwner(uid) + schema + ownerId == uid.
+// - tasks, focusSessions, deals, leaks, goals, rewards, vouchers, checkins, activityLogs:
+//   get/list/delete -> isDocOwner() (resource.data.ownerId == request.auth.uid);
+//   create -> isCreatingOwned() (request.resource.data.ownerId == request.auth.uid) + strict isValidX();
+//   update -> isDocOwner() + areImmutableFieldsUnchanged(...) + strict isValidX();
+//   (focusSessions and activityLogs are append/delete-only: update denied).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function isCreatingOwned() {
+      return isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringBetween(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isDateKey(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidHourlyProfile(hp) {
+      return hp is map
+        && hp.keys().hasAll([
+          'monthlyNetIncome',
+          'weeklyWorkHours',
+          'weeklyCommuteAdminHours',
+          'monthlySideIncome',
+          'targetHourlyRate',
+          'useCalculatedRate'
+        ])
+        && hp.keys().hasOnly([
+          'monthlyNetIncome',
+          'weeklyWorkHours',
+          'weeklyCommuteAdminHours',
+          'monthlySideIncome',
+          'targetHourlyRate',
+          'useCalculatedRate'
+        ])
+        && hp.monthlyNetIncome is number && hp.monthlyNetIncome >= 0 && hp.monthlyNetIncome <= 1000000
+        && hp.weeklyWorkHours is number && hp.weeklyWorkHours >= 0 && hp.weeklyWorkHours <= 168
+        && hp.weeklyCommuteAdminHours is number && hp.weeklyCommuteAdminHours >= 0 && hp.weeklyCommuteAdminHours <= 100
+        && hp.monthlySideIncome is number && hp.monthlySideIncome >= 0 && hp.monthlySideIncome <= 1000000
+        && hp.targetHourlyRate is number && hp.targetHourlyRate >= 1 && hp.targetHourlyRate <= 5000
+        && hp.useCalculatedRate is bool;
+    }
+
+    function isValidRpg(rpg) {
+      return rpg is map
+        && rpg.keys().hasAll([
+          'ecus',
+          'totalEcusEarned',
+          'xp',
+          'attributes',
+          'streakDays',
+          'lastActiveDateKey',
+          'unlockedAchievements'
+        ])
+        && rpg.keys().hasOnly([
+          'ecus',
+          'totalEcusEarned',
+          'xp',
+          'attributes',
+          'streakDays',
+          'lastActiveDateKey',
+          'unlockedAchievements'
+        ])
+        && rpg.ecus is number && rpg.ecus >= 0 && rpg.ecus <= 10000000
+        && rpg.totalEcusEarned is number && rpg.totalEcusEarned >= 0 && rpg.totalEcusEarned <= 10000000
+        && rpg.xp is number && rpg.xp >= 0 && rpg.xp <= 10000000
+        && rpg.streakDays is number && rpg.streakDays >= 0 && rpg.streakDays <= 10000
+        && (rpg.lastActiveDateKey == null || isDateKey(rpg.lastActiveDateKey))
+        && rpg.unlockedAchievements is list && rpg.unlockedAchievements.size() <= 30
+        && rpg.attributes is map
+        && rpg.attributes.keys().hasAll(['temps', 'cash', 'vitalite', 'audace'])
+        && rpg.attributes.keys().hasOnly(['temps', 'cash', 'vitalite', 'audace'])
+        && rpg.attributes.temps is number && rpg.attributes.temps >= 0 && rpg.attributes.temps <= 100
+        && rpg.attributes.cash is number && rpg.attributes.cash >= 0 && rpg.attributes.cash <= 100
+        && rpg.attributes.vitalite is number && rpg.attributes.vitalite >= 0 && rpg.attributes.vitalite <= 100
+        && rpg.attributes.audace is number && rpg.attributes.audace >= 0 && rpg.attributes.audace <= 100;
+    }
+
+    function isValidHighScores(hs) {
+      return hs is map
+        && hs.keys().hasAll([
+          'marketBestProfitEur',
+          'marketGamesPlayed',
+          'chronoBestErrorMs',
+          'chronoBestReactionMs',
+          'chronoGamesPlayed',
+          'chimeBestRound',
+          'chimeGamesPlayed'
+        ])
+        && hs.keys().hasOnly([
+          'marketBestProfitEur',
+          'marketGamesPlayed',
+          'chronoBestErrorMs',
+          'chronoBestReactionMs',
+          'chronoGamesPlayed',
+          'chimeBestRound',
+          'chimeGamesPlayed'
+        ])
+        && hs.marketBestProfitEur is number && hs.marketBestProfitEur >= -10000 && hs.marketBestProfitEur <= 1000000
+        && hs.marketGamesPlayed is number && hs.marketGamesPlayed >= 0 && hs.marketGamesPlayed <= 100000
+        && (hs.chronoBestErrorMs == null || (hs.chronoBestErrorMs is number && hs.chronoBestErrorMs >= 0 && hs.chronoBestErrorMs <= 60000))
+        && (hs.chronoBestReactionMs == null || (hs.chronoBestReactionMs is number && hs.chronoBestReactionMs >= 0 && hs.chronoBestReactionMs <= 60000))
+        && hs.chronoGamesPlayed is number && hs.chronoGamesPlayed >= 0 && hs.chronoGamesPlayed <= 100000
+        && hs.chimeBestRound is number && hs.chimeBestRound >= 0 && hs.chimeBestRound <= 500
+        && hs.chimeGamesPlayed is number && hs.chimeGamesPlayed >= 0 && hs.chimeGamesPlayed <= 100000;
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+          'ownerId',
+          'userName',
+          'theme',
+          'soundEnabled',
+          'soundscape',
+          'soundVolume',
+          'defaultFocusMinutes',
+          'energyToday',
+          'impulseSavedTotalEur',
+          'hourlyProfile',
+          'rpg',
+          'highScores',
+          'customWheelActivities',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'userName',
+          'theme',
+          'soundEnabled',
+          'soundscape',
+          'soundVolume',
+          'defaultFocusMinutes',
+          'energyToday',
+          'impulseSavedTotalEur',
+          'hourlyProfile',
+          'rpg',
+          'highScores',
+          'customWheelActivities',
+          'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isStringBetween(data.userName, 1, 80)
+        && data.theme in ['light', 'dark']
+        && data.soundEnabled is bool
+        && data.soundscape in ['silence', 'rain', 'brown', 'focus']
+        && data.soundVolume is number && data.soundVolume >= 0 && data.soundVolume <= 1
+        && data.defaultFocusMinutes is number && data.defaultFocusMinutes >= 1 && data.defaultFocusMinutes <= 180
+        && data.energyToday in ['turbo', 'cruise', 'eco']
+        && data.impulseSavedTotalEur is number && data.impulseSavedTotalEur >= 0 && data.impulseSavedTotalEur <= 10000000
+        && isValidHourlyProfile(data.hourlyProfile)
+        && isValidRpg(data.rpg)
+        && isValidHighScores(data.highScores)
+        && data.customWheelActivities is list && data.customWheelActivities.size() <= 60
+        && isStringBetween(data.updatedAt, 1, 40);
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'tier', 'category', 'estimatedMin', 'done', 'dateKey', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'tier', 'category', 'estimatedMin', 'potentialEur', 'done', 'completedAt', 'dateKey', 'createdAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.title, 1, 200)
+        && data.tier in ['royal', 'key', 'blitz']
+        && data.category in ['temps', 'cash', 'perso', 'fun']
+        && data.estimatedMin is number && data.estimatedMin >= 1 && data.estimatedMin <= 1440
+        && isOptionalNumber(data, 'potentialEur', 0, 10000000)
+        && data.done is bool
+        && isOptionalString(data, 'completedAt', 40)
+        && isDateKey(data.dateKey)
+        && isStringBetween(data.createdAt, 1, 40);
+    }
+
+    function isValidFocusSession(data) {
+      return data.keys().hasAll(['ownerId', 'dateKey', 'minutes', 'valueCreatedEur', 'ecusEarned', 'completedAt'])
+        && data.keys().hasOnly(['ownerId', 'dateKey', 'minutes', 'taskId', 'taskTitle', 'valueCreatedEur', 'ecusEarned', 'completedAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isDateKey(data.dateKey)
+        && data.minutes is number && data.minutes >= 1 && data.minutes <= 600
+        && isOptionalString(data, 'taskId', 128)
+        && isOptionalString(data, 'taskTitle', 200)
+        && data.valueCreatedEur is number && data.valueCreatedEur >= 0 && data.valueCreatedEur <= 1000000
+        && data.ecusEarned is number && data.ecusEarned >= 0 && data.ecusEarned <= 10000
+        && isStringBetween(data.completedAt, 1, 40);
+    }
+
+    function isValidDeal(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'category',
+          'platform',
+          'stage',
+          'buyPrice',
+          'sellPrice',
+          'shippingCost',
+          'otherFees',
+          'timeSpentMin',
+          'notes',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'category',
+          'platform',
+          'stage',
+          'buyPrice',
+          'sellPrice',
+          'shippingCost',
+          'otherFees',
+          'timeSpentMin',
+          'notes',
+          'createdAt',
+          'soldAt'
+        ])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.title, 1, 200)
+        && isStringBetween(data.category, 1, 60)
+        && data.platform in ['vinted', 'leboncoin', 'ebay', 'cardmarket', 'stockx', 'malt', 'urssaf_vente', 'urssaf_service', 'direct']
+        && data.stage in ['radar', 'stock', 'listed', 'sold']
+        && data.buyPrice is number && data.buyPrice >= 0 && data.buyPrice <= 10000000
+        && data.sellPrice is number && data.sellPrice >= 0 && data.sellPrice <= 10000000
+        && data.shippingCost is number && data.shippingCost >= 0 && data.shippingCost <= 100000
+        && data.otherFees is number && data.otherFees >= 0 && data.otherFees <= 100000
+        && data.timeSpentMin is number && data.timeSpentMin >= 1 && data.timeSpentMin <= 100000
+        && isStringBetween(data.notes, 0, 500)
+        && isStringBetween(data.createdAt, 1, 40)
+        && isOptionalString(data, 'soldAt', 40);
+    }
+
+    function isValidLeak(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'category', 'monthlyCost', 'frequencyLabel', 'status', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'category', 'monthlyCost', 'frequencyLabel', 'status', 'cutAt', 'createdAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.name, 1, 140)
+        && isStringBetween(data.category, 1, 60)
+        && data.monthlyCost is number && data.monthlyCost > 0 && data.monthlyCost <= 100000
+        && isStringBetween(data.frequencyLabel, 1, 60)
+        && data.status in ['active', 'cut']
+        && isOptionalString(data, 'cutAt', 40)
+        && isStringBetween(data.createdAt, 1, 40);
+    }
+
+    function isValidGoal(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'targetEur', 'savedEur', 'horizonLabel', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'targetEur', 'savedEur', 'horizonLabel', 'createdAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.title, 1, 160)
+        && data.targetEur is number && data.targetEur > 0 && data.targetEur <= 100000000
+        && data.savedEur is number && data.savedEur >= 0 && data.savedEur <= 100000000
+        && isStringBetween(data.horizonLabel, 0, 60)
+        && isStringBetween(data.createdAt, 1, 40);
+    }
+
+    function isValidReward(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'description', 'costEcus', 'category', 'timesClaimed', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'description', 'costEcus', 'category', 'timesClaimed', 'createdAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.title, 1, 160)
+        && isStringBetween(data.description, 0, 300)
+        && data.costEcus is number && data.costEcus >= 1 && data.costEcus <= 100000
+        && data.category in ['plaisir', 'loisir', 'achat', 'repos']
+        && data.timesClaimed is number && data.timesClaimed >= 0 && data.timesClaimed <= 100000
+        && isStringBetween(data.createdAt, 1, 40);
+    }
+
+    function isValidVoucher(data) {
+      return data.keys().hasAll(['ownerId', 'rewardId', 'title', 'costEcus', 'claimedAt', 'redeemed'])
+        && data.keys().hasOnly(['ownerId', 'rewardId', 'title', 'costEcus', 'claimedAt', 'redeemed', 'redeemedAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.rewardId, 1, 128)
+        && isStringBetween(data.title, 1, 160)
+        && data.costEcus is number && data.costEcus >= 0 && data.costEcus <= 100000
+        && isStringBetween(data.claimedAt, 1, 40)
+        && data.redeemed is bool
+        && isOptionalString(data, 'redeemedAt', 40);
+    }
+
+    function isValidCheckin(data) {
+      return data.keys().hasAll(['ownerId', 'dateKey', 'mood', 'energy', 'winNote', 'focusMinutes', 'tasksCompleted', 'cashLoggedEur', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'dateKey', 'mood', 'energy', 'winNote', 'focusMinutes', 'tasksCompleted', 'cashLoggedEur', 'createdAt'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isDateKey(data.dateKey)
+        && data.mood is number && data.mood >= 1 && data.mood <= 5
+        && data.energy in ['turbo', 'cruise', 'eco']
+        && isStringBetween(data.winNote, 0, 400)
+        && data.focusMinutes is number && data.focusMinutes >= 0 && data.focusMinutes <= 1440
+        && data.tasksCompleted is number && data.tasksCompleted >= 0 && data.tasksCompleted <= 500
+        && data.cashLoggedEur is number && data.cashLoggedEur >= 0 && data.cashLoggedEur <= 10000000
+        && isStringBetween(data.createdAt, 1, 40);
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['ownerId', 'timestamp', 'type', 'title'])
+        && data.keys().hasOnly(['ownerId', 'timestamp', 'type', 'title', 'deltaEcus', 'deltaXp', 'deltaEur'])
+        && isStringBetween(data.ownerId, 1, 128)
+        && isStringBetween(data.timestamp, 1, 40)
+        && data.type in ['task', 'focus', 'deal', 'leak', 'impulse', 'game', 'reward', 'checkin', 'wheel']
+        && isStringBetween(data.title, 1, 240)
+        && isOptionalNumber(data, 'deltaEcus', -100000, 100000)
+        && isOptionalNumber(data, 'deltaXp', 0, 100000)
+        && isOptionalNumber(data, 'deltaEur', -10000000, 10000000);
+    }
+
+    match /userProfiles/{uid} {
+      allow get, delete: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) && isValidUserProfile(request.resource.data, uid);
+      allow update: if isOwner(uid)
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidUserProfile(request.resource.data, uid);
+    }
+
+    match /tasks/{taskId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidTask(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidTask(request.resource.data);
+    }
+
+    match /focusSessions/{sessionId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidFocusSession(request.resource.data);
+      allow update: if false;
+    }
+
+    match /deals/{dealId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidDeal(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidDeal(request.resource.data);
+    }
+
+    match /leaks/{leakId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidLeak(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidLeak(request.resource.data);
+    }
+
+    match /goals/{goalId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidGoal(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidGoal(request.resource.data);
+    }
+
+    match /rewards/{rewardId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidReward(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidReward(request.resource.data);
+    }
+
+    match /vouchers/{voucherId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidVoucher(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'rewardId', 'title', 'costEcus', 'claimedAt'])
+        && isValidVoucher(request.resource.data);
+    }
+
+    match /checkins/{checkinId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidCheckin(request.resource.data);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'dateKey'])
+        && isValidCheckin(request.resource.data);
+    }
+
+    match /activityLogs/{logId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isCreatingOwned() && isValidActivityLog(request.resource.data);
+      allow update: if false;
+    }
+  }
+}

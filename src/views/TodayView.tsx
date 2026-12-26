@@ -93,18 +93,18 @@ export function TodayView({ store, onNavigate }: TodayViewProps) {
 
   return (
     <div className="stack" style={{ gap: 22 }}>
-      {state.settings.isDemoData && (
+      {!store.user && (
         <div className="demo-strip" role="note">
           <span>
-            <strong>Mode Vitrine actif</strong> — Des exemples réalistes sont chargés pour explorer Chronor tout de suite.
+            <strong>Aperçu interactif</strong> — Connecte-toi avec Google pour enregistrer tes missions, flips et récompenses sur tous tes appareils.
           </span>
           <button
             type="button"
-            id="reset-demo-btn"
+            id="today-signin-btn"
             className="btn btn-sm btn-primary"
-            onClick={store.resetToClean}
+            onClick={() => void store.signInWithGoogle()}
           >
-            Repartir à zéro (mes vraies données)
+            Se connecter avec Google
           </button>
         </div>
       )}

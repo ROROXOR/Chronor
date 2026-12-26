@@ -380,15 +380,27 @@ export function ProgressView({ store }: ProgressViewProps) {
           )}
         </section>
 
-        <section className="panel stack" aria-label="Souveraineté des données locales">
+        <section className="panel stack" aria-label="Compte et sauvegarde">
           <div className="panel-header" style={{ marginBottom: 4 }}>
             <div>
-              <h2>Données 100 % Locales & Sauvegarde</h2>
+              <h2>Mon Compte & Sauvegarde</h2>
               <p className="panel-subtitle">
-                Aucune donnée ne quitte ton appareil. Exporte ou restaure ton coffre JSON à tout moment.
+                {store.user
+                  ? `Synchronisé en temps réel avec ${store.user.email || 'ton compte Google'}. Exporte ou restaure tes données en JSON à tout moment.`
+                  : 'Connecte-toi avec Google pour synchroniser tes données sur tous tes appareils.'}
               </p>
             </div>
           </div>
+
+          {!store.user && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void store.signInWithGoogle()}
+            >
+              Se connecter avec Google
+            </button>
+          )}
 
           <div className="field">
             <label htmlFor="profile-name-input">Prénom / Pseudo affiché</label>
@@ -396,7 +408,7 @@ export function ProgressView({ store }: ProgressViewProps) {
               id="profile-name-input"
               className="input"
               value={state.settings.userName}
-              onChange={(e) => store.updateUserName(e.target.value)}
+              onChange={(e) => void store.updateUserName(e.target.value)}
             />
           </div>
 
@@ -425,13 +437,13 @@ export function ProgressView({ store }: ProgressViewProps) {
           <div className="divider" />
 
           <div className="row-wrap">
-            <button type="button" className="btn btn-sm" onClick={store.resetToClean}>
+            <button type="button" className="btn btn-sm" onClick={() => void store.resetToClean()}>
               <RotateCcw size={14} />
               Repartir sur une feuille blanche
             </button>
-            <button type="button" className="btn btn-sm" onClick={store.loadDemoShowcase}>
+            <button type="button" className="btn btn-sm" onClick={() => void store.loadDemoShowcase()}>
               <Sparkles size={14} />
-              Recharger le Mode Vitrine
+              Charger des exemples dans mon compte
             </button>
           </div>
         </section>

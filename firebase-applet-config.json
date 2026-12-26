@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyCmWy_f9Usp_Ocp6B7WDciKEVobHEClHy4",
+  "appId": "1:236360756941:web:62d3603d7e5b6214764384",
+  "authDomain": "chronor-app-rrx.firebaseapp.com",
+  "messagingSenderId": "236360756941",
+  "projectId": "chronor-app-rrx",
+  "projectNumber": "236360756941",
+  "storageBucket": "chronor-app-rrx.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "chronor-db"
+}
