@@ -19,6 +19,8 @@ concurrency:
 jobs:
   verify-and-build:
     runs-on: ubuntu-latest
+    outputs:
+      pages_ready: ${{ steps.pages.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,20 +45,20 @@ jobs:
           VITE_BASE_PATH: ./
         run: npm run build
 
-      - name: Configure GitHub Pages
+      - name: Check GitHub Pages configuration
+        id: pages
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        continue-on-error: true
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Upload Pages artifact
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.pages.outcome == 'success'
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
 
   deploy-pages:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.verify-and-build.outputs.pages_ready == 'true'
     needs: verify-and-build
     environment:
       name: github-pages
